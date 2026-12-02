@@ -21,17 +21,17 @@ python <skill-dir>/scripts/study_log.py <command> ...
 ```
 
 - 所有会话命令都显式提供规范化 `--project`，不从脚本当前目录推断项目。
-- `--provider auto` 同时发现 Claude Code 和 Codex；也可以限制为 `claude` 或 `codex`。
+- `--provider auto` 同时发现 Claude Code、Codex 和 Antigravity；也可以限制为 `claude`、`codex` 或 `antigravity`。
 - `--session` 接受稳定 ID 或无歧义前缀；跨 provider 重名时使用 `provider:id`。`--source` 直接指定 JSONL。两者互斥。
-- 发现只接受与 `--project` 精确匹配的根会话，排除 subagent、sidechain、fork 和 compact summary。
-- 自动发现默认读取客户端的用户级会话目录；测试时可以分别用 `STUDY_LOG_CODEX_SESSIONS_DIR` 与 `STUDY_LOG_CLAUDE_PROJECTS_DIR` 指向合成数据。
+- 发现只接受与 `--project` 精确匹配的根会话，排除 subagent、sidechain、fork 和 compact summary。Antigravity 自动优先读取 `.system_generated/logs/transcript_full.jsonl`（缺失时回退 `transcript.jsonl`），并从 `conversation_summaries.db` 或子代理清单严格核对项目与根会话身份。
+- 自动发现默认读取客户端的用户级会话目录（含 `~/.gemini/antigravity-cli/brain` 与 `~/.gemini/antigravity/brain`）；测试时可以分别用 `STUDY_LOG_CODEX_SESSIONS_DIR`、`STUDY_LOG_CLAUDE_PROJECTS_DIR` 与 `STUDY_LOG_ANTIGRAVITY_BRAIN_DIR` 指向合成数据。
 
 ## 命令契约
 
 ### `list`
 
 ```text
-study_log.py list --project <absolute-project> [--provider auto|codex|claude] [--date YYYY-MM-DD]
+study_log.py list --project <absolute-project> [--provider auto|antigravity|codex|claude] [--date YYYY-MM-DD]
 ```
 
 返回根会话候选、source SHA-256、稳定 session ID、首末时间、消息数和已遮盖敏感值的首条用户预览。
@@ -39,7 +39,7 @@ study_log.py list --project <absolute-project> [--provider auto|codex|claude] [-
 ### `preview`
 
 ```text
-study_log.py preview --project <project> (--session <id> | --source <jsonl>)
+study_log.py preview --project <project> (--session <id> | --source <jsonl>) [boundary options]
 ```
 
 返回稳定 message ID、边界预览、role／phase、隐私风险类别和 source SHA-256。预览永远遮盖检测到的凭据与个人标识值；完整文本只在后续受控输出中出现。

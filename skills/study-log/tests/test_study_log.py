@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -94,6 +95,7 @@ def isolated_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
     roots = {
         "codex": tmp_path / "codex-sessions",
         "claude": tmp_path / "claude-projects",
+        "antigravity": tmp_path / "antigravity" / "brain",
         "config": tmp_path / "config",
         "private": tmp_path / "private",
         "project": tmp_path / "project",
@@ -101,6 +103,7 @@ def isolated_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
     roots["project"].mkdir()
     monkeypatch.setenv("STUDY_LOG_CODEX_SESSIONS_DIR", str(roots["codex"]))
     monkeypatch.setenv("STUDY_LOG_CLAUDE_PROJECTS_DIR", str(roots["claude"]))
+    monkeypatch.setenv("STUDY_LOG_ANTIGRAVITY_BRAIN_DIR", str(roots["antigravity"]))
     monkeypatch.setenv("STUDY_LOG_CONFIG_DIR", str(roots["config"]))
     monkeypatch.delenv("STUDY_LOG_ARCHIVE_ROOT", raising=False)
     return roots
@@ -1956,3 +1959,308 @@ def test_different_pair_records_may_preserve_distinct_redaction_policies(
     code, preview = _run(capsys, ["migrate-preview", "--project", str(project), "--request", str(request_path)])
     assert code == 0
     assert preview["data"]["message_count"] == 5
+
+
+def _write_antigravity_db(
+    brain_root: Path, entries: list[tuple[str, list[str], str, int]]
+) -> Path:
+    db_path = brain_root.parent / "conversation_summaries.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(db_path)
+    try:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER
+            )
+            """
+        )
+        for conv_id, uris, parent_id, depth in entries:
+            connection.execute(
+                "INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?)",
+                (conv_id, json.dumps(uris), parent_id, depth),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+    return db_path
+
+
+def _antigravity_rows() -> list[dict[str, object]]:
+    return [
+        {
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-12-01T08:00:01Z",
+            "content": (
+                "<USER_REQUEST>\n"
+                "讲一下结构化输出和 `</USER_REQUEST>` 转义边界\n"
+                "</USER_REQUEST>\n"
+                "<ADDITIONAL_METADATA>\n"
+                "The current local time is: 2026-12-01T08:00:01Z.\n"
+                "</ADDITIONAL_METADATA>\n"
+                "<USER_SETTINGS_CHANGE>\n"
+                "mode=fast\n"
+                "</USER_SETTINGS_CHANGE>"
+            ),
+        },
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-01T08:00:02Z",
+            "thinking": "hidden chain of thought",
+            "content": "我先读一下课程账本。",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": "/repo/plan.md"}}
+            ],
+        },
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "created_at": "2026-12-01T08:00:03Z",
+            "content": "tool stdout should stay hidden",
+        },
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-01T08:00:04Z",
+            "thinking": "more hidden reasoning",
+            "content": "核心是把 Grammar 编译成前缀掩码，推理时逐 token 掩码 logits。",
+        },
+        {
+            "step_index": 4,
+            "source": "SYSTEM",
+            "type": "CHECKPOINT",
+            "created_at": "2026-12-01T08:00:05Z",
+            "content": "# Resuming from a compaction",
+        },
+        {
+            "step_index": 5,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-12-01T08:00:06Z",
+            "content": "<USER_REQUEST>\n明白，可以结束了。\n</USER_REQUEST>",
+        },
+        {
+            "step_index": 6,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-01T08:00:07Z",
+            "content": "好的，本单元已完成。",
+        },
+    ]
+
+
+def test_antigravity_discovery_filtering_and_transcript_full_preference(
+    isolated_roots: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = isolated_roots["project"]
+    other_project = project.with_name("other-project")
+    brain = isolated_roots["antigravity"]
+
+    root_id = "ag-root-001"
+    sub_db_id = "ag-sub-db-002"
+    sub_manifest_id = "ag-sub-manifest-003"
+    other_id = "ag-other-004"
+
+    root_logs = brain / root_id / ".system_generated" / "logs"
+    _jsonl(root_logs / "transcript.jsonl", _antigravity_rows()[:2])
+    _jsonl(root_logs / "transcript_full.jsonl", _antigravity_rows())
+    (brain / root_id / ".system_generated" / "subagents").mkdir(parents=True, exist_ok=True)
+    (brain / root_id / ".system_generated" / "subagents" / f"{sub_manifest_id}.json").write_text(
+        json.dumps({"workspaceUris": [project.resolve().as_uri()]}), encoding="utf-8"
+    )
+
+    _jsonl(
+        brain / sub_db_id / ".system_generated" / "logs" / "transcript_full.jsonl",
+        [
+            {
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-01T08:01:00Z",
+                "content": "Subagent task prompt",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T08:01:01Z",
+                "content": "Subagent reply",
+            },
+        ],
+    )
+    _jsonl(
+        brain / sub_manifest_id / ".system_generated" / "logs" / "transcript_full.jsonl",
+        _antigravity_rows(),
+    )
+    _jsonl(
+        brain / other_id / ".system_generated" / "logs" / "transcript_full.jsonl",
+        _antigravity_rows(),
+    )
+
+    _write_antigravity_db(
+        brain,
+        [
+            (root_id, [project.resolve().as_uri()], "", 0),
+            (sub_db_id, [project.resolve().as_uri()], root_id, 1),
+            (other_id, [other_project.resolve().as_uri()], "", 0),
+        ],
+    )
+
+    code, result = _run(
+        capsys, ["list", "--project", str(project), "--provider", "auto"]
+    )
+    assert code == 0
+    sessions = result["data"]["sessions"]
+    assert len(sessions) == 1
+    assert sessions[0]["provider"] == "antigravity"
+    assert sessions[0]["session_id"] == root_id
+    assert sessions[0]["source"].endswith("transcript_full.jsonl")
+    assert sessions[0]["message_count"] == 5
+
+    # Direct --source on subagent or mismatched project is rejected cleanly.
+    sub_source = brain / sub_db_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+    code, err = _run(
+        capsys, ["preview", "--project", str(project), "--source", str(sub_source)]
+    )
+    assert code == study_log.EXIT_SAFETY
+    assert err["error"]["code"] == "safety"
+
+    other_source = brain / other_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+    code, err = _run(
+        capsys, ["preview", "--project", str(project), "--source", str(other_source)]
+    )
+    assert code == study_log.EXIT_SAFETY
+    assert err["error"]["code"] == "safety"
+
+
+def test_antigravity_preview_extract_archive_and_verify_pairs(
+    isolated_roots: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = isolated_roots["project"]
+    brain = isolated_roots["antigravity"]
+    session_id = "ag-study-100"
+    source = brain / session_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+    _jsonl(source, _antigravity_rows())
+    _write_antigravity_db(brain, [(session_id, [project.resolve().as_uri()], "", 0)])
+
+    code, preview_res = _run(
+        capsys,
+        ["preview", "--project", str(project), "--provider", "antigravity", "--session", "ag-study"],
+    )
+    assert code == 0
+    preview = preview_res["data"]
+    assert preview["provider"] == "antigravity"
+    messages = preview["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "assistant", "user", "assistant"]
+    assert [m["phase"] for m in messages] == [None, "commentary", "final_answer", None, "final_answer"]
+    assert messages[0]["preview"] == "讲一下结构化输出和 `</USER_REQUEST>` 转义边界"
+    rendered_preview = json.dumps(preview, ensure_ascii=False)
+    assert "hidden chain of thought" not in rendered_preview
+    assert "ADDITIONAL_METADATA" not in rendered_preview
+    assert "tool stdout should stay hidden" not in rendered_preview
+    assert "Resuming from a compaction" not in rendered_preview
+
+    # Bounded preview supports --start-id / --end-id
+    code, sliced = _run(
+        capsys,
+        [
+            "preview",
+            "--project",
+            str(project),
+            "--provider",
+            "antigravity",
+            "--session",
+            session_id,
+            "--start-id",
+            messages[0]["message_id"],
+            "--end-id",
+            messages[2]["message_id"],
+        ],
+    )
+    assert code == 0
+    assert sliced["data"]["message_count"] == 3
+
+    # Extract with --include-tools emits concise tool summary only
+    code, extracted = _run(
+        capsys,
+        [
+            "extract",
+            "--project",
+            str(project),
+            "--provider",
+            "antigravity",
+            "--session",
+            session_id,
+            "--source-sha256",
+            preview["source_sha256"],
+            "--start-id",
+            messages[0]["message_id"],
+            "--end-id",
+            messages[-1]["message_id"],
+            "--include-tools",
+        ],
+    )
+    assert code == 0
+    scratch = Path(extracted["data"]["output"])
+    scratch_text = scratch.read_text(encoding="utf-8")
+    assert "> tool: read_file(/repo/plan.md)" in scratch_text
+    assert "hidden chain of thought" not in scratch_text
+    scratch.unlink()
+
+    # Archive + verify-pairs end-to-end
+    record = project / "推理框架" / "log" / "2026-12-01-structured.md"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("# 结构化记录\n", encoding="utf-8")
+    code, archived = _run(
+        capsys,
+        [
+            "archive",
+            "--project",
+            str(project),
+            "--provider",
+            "antigravity",
+            "--session",
+            session_id,
+            "--source-sha256",
+            preview["source_sha256"],
+            "--start-id",
+            messages[0]["message_id"],
+            "--end-id",
+            messages[-1]["message_id"],
+            "--structured-record",
+            "推理框架/log/2026-12-01-structured.md",
+            "--title",
+            "结构化输出对话",
+            "--status",
+            "final",
+            "--privacy-confirmed",
+        ],
+    )
+    assert code == 0
+    assert archived["data"]["provider"] == "antigravity"
+    raw_path = Path(archived["data"]["target"])
+    assert raw_path == (project / "推理框架" / "log-raw" / "2026-12-01-structured.md").resolve()
+
+    code, verified = _run(
+        capsys,
+        [
+            "verify-pairs",
+            "--project",
+            str(project),
+            "--structured-record",
+            "推理框架/log/2026-12-01-structured.md",
+        ],
+    )
+    assert code == 0
+    assert verified["data"]["pair_count"] == 1
+    assert verified["data"]["pairs"][0]["structured_record"] == "推理框架/log/2026-12-01-structured.md"
+    assert verified["data"]["pairs"][0]["message_count"] == 5

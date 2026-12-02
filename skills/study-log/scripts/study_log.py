@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -19,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Iterable, Sequence, cast
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 
 SCHEMA_VERSION = 1
@@ -47,7 +48,20 @@ ERROR_EXIT_CODES = {
 
 VISIBLE_ROLES = {"user", "assistant"}
 TEXT_CONTENT_TYPES = {"input_text", "output_text", "text"}
-PROVIDERS = {"auto", "claude", "codex"}
+PROVIDERS = {"auto", "antigravity", "claude", "codex"}
+ANTIGRAVITY_RECORD_TYPES = {
+    "USER_INPUT",
+    "PLANNER_RESPONSE",
+    "GENERIC",
+    "SYSTEM_MESSAGE",
+    "CHECKPOINT",
+}
+ANTIGRAVITY_STRIP_PATTERNS = (
+    re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL),
+    re.compile(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", re.DOTALL),
+    re.compile(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", re.DOTALL),
+    re.compile(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", re.DOTALL),
+)
 
 COMMON_STRIP_PATTERNS = (
     re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL),
@@ -256,6 +270,220 @@ def _claude_projects_root() -> Path:
     return Path(override).expanduser() if override else Path.home() / ".claude" / "projects"
 
 
+def _antigravity_brain_roots() -> tuple[Path, ...]:
+    override = os.environ.get("STUDY_LOG_ANTIGRAVITY_BRAIN_DIR")
+    if override is not None:
+        raw_items = [item.strip() for item in override.split(os.pathsep) if item.strip()]
+        candidates = [Path(item).expanduser() for item in raw_items]
+    else:
+        candidates = [
+            Path.home() / ".gemini" / "antigravity-cli" / "brain",
+            Path.home() / ".gemini" / "antigravity" / "brain",
+        ]
+    seen: set[str] = set()
+    roots: list[Path] = []
+    for path in candidates:
+        key = os.path.normcase(os.path.normpath(str(path.resolve(strict=False))))
+        if key not in seen:
+            seen.add(key)
+            roots.append(path)
+    return tuple(roots)
+
+
+def _file_uri_to_path(value: str) -> str:
+    raw = value.strip()
+    if not raw.casefold().startswith("file://"):
+        return raw
+    parsed = urlparse(raw)
+    path = unquote(parsed.path)
+    if parsed.netloc and parsed.netloc.casefold() != "localhost":
+        path = f"//{parsed.netloc}{path}"
+    if re.match(r"^/[A-Za-z]:/", path):
+        path = path[1:]
+    return path
+
+
+def _antigravity_conversation_dir(source: Path) -> tuple[Path | None, Path | None]:
+    if source.parent.name == "logs" and source.parent.parent.name == ".system_generated":
+        conv_dir = source.parent.parent.parent
+        return conv_dir, conv_dir.parent
+    return None, None
+
+
+def _antigravity_db_entry(
+    brain_root: Path | None, session_id: str
+) -> tuple[tuple[str, ...], bool] | None:
+    if brain_root is None:
+        return None
+    db_path = brain_root.parent / "conversation_summaries.db"
+    if not db_path.is_file():
+        return None
+    connection: sqlite3.Connection | None = None
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=2.0)
+        row = connection.execute(
+            "SELECT workspace_uris, parent_conversation_id, nesting_depth "
+            "FROM conversation_summaries WHERE conversation_id = ?",
+            (session_id,),
+        ).fetchone()
+    except (sqlite3.Error, ValueError, OSError):
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
+    if row is None:
+        return None
+    raw_uris, parent_id, nesting_depth = row
+    workspaces: list[str] = []
+    if isinstance(raw_uris, str) and raw_uris.strip():
+        try:
+            parsed = json.loads(raw_uris)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, str) and item.strip():
+                    workspaces.append(_file_uri_to_path(item))
+    is_root = not bool(parent_id) and (nesting_depth in (None, 0))
+    return tuple(workspaces), is_root
+
+
+def _antigravity_is_listed_subagent(brain_root: Path | None, session_id: str) -> bool:
+    if brain_root is None or not brain_root.is_dir():
+        return False
+    try:
+        for sibling in brain_root.iterdir():
+            if not sibling.is_dir():
+                continue
+            marker = sibling / ".system_generated" / "subagents" / f"{session_id}.json"
+            if marker.is_file():
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _antigravity_subagent_manifest_workspaces(conv_dir: Path | None) -> tuple[str, ...]:
+    if conv_dir is None:
+        return ()
+    subagents_dir = conv_dir / ".system_generated" / "subagents"
+    if not subagents_dir.is_dir():
+        return ()
+    workspaces: list[str] = []
+    try:
+        for manifest in sorted(subagents_dir.glob("*.json")):
+            try:
+                payload = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            raw_uris = payload.get("workspaceUris")
+            if isinstance(raw_uris, list):
+                for item in raw_uris:
+                    if isinstance(item, str) and item.strip():
+                        workspaces.append(_file_uri_to_path(item))
+    except OSError:
+        return ()
+    return tuple(dict.fromkeys(workspaces))
+
+
+def _antigravity_row_workspaces(rows: Sequence[ParsedRow]) -> tuple[str, ...]:
+    workspaces: list[str] = []
+    for parsed in rows:
+        row = parsed.value
+        raw_uris = row.get("workspace_uris") or row.get("workspaceUris")
+        if isinstance(raw_uris, list):
+            for item in raw_uris:
+                if isinstance(item, str) and item.strip():
+                    workspaces.append(_file_uri_to_path(item))
+        cwd = row.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            workspaces.append(_file_uri_to_path(cwd))
+    return tuple(dict.fromkeys(workspaces))
+
+
+def _antigravity_meta(
+    rows: Sequence[ParsedRow], source: Path
+) -> tuple[str, tuple[str, ...], bool]:
+    conv_dir, brain_root = _antigravity_conversation_dir(source)
+    session_id: str | None = None
+    has_user_input = False
+    has_system_message = False
+    for parsed in rows:
+        row = parsed.value
+        if session_id is None:
+            candidate_id = row.get("conversation_id") or row.get("session_id")
+            if isinstance(candidate_id, str) and candidate_id:
+                session_id = candidate_id
+        row_type = row.get("type")
+        if row_type == "USER_INPUT":
+            has_user_input = True
+        elif row_type == "SYSTEM_MESSAGE":
+            has_system_message = True
+    if session_id is None:
+        session_id = conv_dir.name if conv_dir is not None else source.stem
+
+    db_entry = _antigravity_db_entry(brain_root, session_id)
+    is_root = True
+    workspaces: tuple[str, ...] = ()
+    if db_entry is not None:
+        workspaces, is_root = db_entry
+    if "subagents" in {part.casefold() for part in source.parts}:
+        is_root = False
+    if is_root and _antigravity_is_listed_subagent(brain_root, session_id):
+        is_root = False
+    if is_root and not has_user_input and has_system_message:
+        is_root = False
+
+    if not workspaces:
+        workspaces = _antigravity_subagent_manifest_workspaces(conv_dir)
+    if not workspaces:
+        workspaces = _antigravity_row_workspaces(rows)
+    return session_id, workspaces, is_root
+
+
+def _probe_antigravity_ref(source: Path, project: str) -> SessionRef | None:
+    """Filter Antigravity sessions by root status and workspace before full load."""
+
+    conv_dir, brain_root = _antigravity_conversation_dir(source)
+    session_id = conv_dir.name if conv_dir is not None else source.stem
+    if "subagents" in {part.casefold() for part in source.parts}:
+        return None
+    db_entry = _antigravity_db_entry(brain_root, session_id)
+    if db_entry is not None:
+        workspaces, is_root = db_entry
+        if not is_root:
+            return None
+        if _antigravity_is_listed_subagent(brain_root, session_id):
+            return None
+        if workspaces:
+            if not any(_same_project(ws, project) for ws in workspaces):
+                return None
+            return SessionRef(
+                "antigravity",
+                source.resolve(strict=False),
+                session_id,
+                _canonical_project(project),
+            )
+    elif _antigravity_is_listed_subagent(brain_root, session_id):
+        return None
+
+    try:
+        session = _load_session(
+            source,
+            provider="antigravity",
+            project=project,
+            tail_lenient=True,
+        )
+    except StudyLogError as exc:
+        if exc.spec.kind in {"safety", "not_found"}:
+            return None
+        raise
+    return session.ref
+
+
 def _probe_codex_ref(source: Path, project: str) -> SessionRef | None:
     """Read only Codex session metadata while filtering unrelated projects."""
 
@@ -410,6 +638,13 @@ def _detect_provider(rows: Sequence[ParsedRow]) -> str:
                     details={"field": "record.message", "line": parsed.line_number},
                 )
             return "claude"
+    for parsed in rows:
+        row = parsed.value
+        row_type = _schema_string_field(
+            row, "type", context="record", line_number=parsed.line_number
+        )
+        if row_type in ANTIGRAVITY_RECORD_TYPES:
+            return "antigravity"
     raise StudyLogError("malformed", "could not identify session provider from JSONL schema")
 
 
@@ -489,6 +724,17 @@ def _clean_codex_user_text(text: str, *, keep_client_context: bool) -> str:
     return _clean_common_text(text)
 
 
+def _clean_antigravity_user_text(text: str, *, keep_client_context: bool) -> str:
+    if keep_client_context:
+        return _clean_common_text(text)
+    for pattern in ANTIGRAVITY_STRIP_PATTERNS:
+        text = pattern.sub("", text)
+    text = text.strip()
+    if text.startswith("<USER_REQUEST>") and text.endswith("</USER_REQUEST>"):
+        text = text[len("<USER_REQUEST>") : -len("</USER_REQUEST>")]
+    return _clean_common_text(text)
+
+
 def _content_text(
     content: object, *, allowed_types: set[str], source_line: int
 ) -> str:
@@ -548,10 +794,16 @@ def _brief_tool_input(value: object) -> str:
         for key in (
             "file_path",
             "path",
+            "Path",
+            "Cwd",
+            "DirectoryPath",
             "description",
+            "Description",
             "skill",
             "pattern",
             "query",
+            "CommandLine",
+            "toolSummary",
             "command",
             "cmd",
         ):
@@ -841,6 +1093,115 @@ def _claude_messages(
     return messages
 
 
+def _antigravity_messages(
+    rows: Sequence[ParsedRow],
+    *,
+    session_id: str,
+    include_tools: bool,
+    keep_client_context: bool,
+) -> list[DialogueMessage]:
+    messages: list[DialogueMessage] = []
+    for parsed in rows:
+        row = parsed.value
+        row_type = _schema_string_field(
+            row, "type", context="record", line_number=parsed.line_number
+        )
+        if row_type not in {"USER_INPUT", "PLANNER_RESPONSE"}:
+            continue
+        timestamp = _schema_string_field(
+            row, "created_at", context="record", line_number=parsed.line_number
+        ) or ""
+        raw_content = row.get("content")
+        if raw_content is not None and not isinstance(raw_content, str):
+            raise StudyLogError(
+                "malformed",
+                "Antigravity record.content must be a string",
+                details={
+                    "field": "record.content",
+                    "line": parsed.line_number,
+                    "json_type": type(raw_content).__name__,
+                },
+            )
+        if row_type == "USER_INPUT":
+            if not raw_content:
+                continue
+            text = _clean_antigravity_user_text(
+                raw_content, keep_client_context=keep_client_context
+            )
+            if not text:
+                continue
+            messages.append(
+                _build_message(
+                    provider="antigravity",
+                    session_id=session_id,
+                    source_line=parsed.line_number,
+                    role="user",
+                    timestamp=timestamp,
+                    phase=None,
+                    text=text,
+                )
+            )
+        else:
+            raw_tool_calls = row.get("tool_calls")
+            if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
+                raise StudyLogError(
+                    "malformed",
+                    "Antigravity record.tool_calls must be an array",
+                    details={
+                        "field": "record.tool_calls",
+                        "line": parsed.line_number,
+                        "json_type": type(raw_tool_calls).__name__,
+                    },
+                )
+            has_tool_calls = bool(raw_tool_calls)
+            text = _clean_common_text(raw_content) if raw_content else ""
+            if text:
+                messages.append(
+                    _build_message(
+                        provider="antigravity",
+                        session_id=session_id,
+                        source_line=parsed.line_number,
+                        role="assistant",
+                        timestamp=timestamp,
+                        phase="commentary" if has_tool_calls else "final_answer",
+                        text=text,
+                    )
+                )
+            if include_tools and raw_tool_calls:
+                for tool_index, call_object in enumerate(
+                    cast(list[object], raw_tool_calls), start=1
+                ):
+                    if not isinstance(call_object, dict):
+                        raise StudyLogError(
+                            "malformed",
+                            "Antigravity record.tool_calls entries must be objects",
+                            details={
+                                "field": f"record.tool_calls[{tool_index - 1}]",
+                                "line": parsed.line_number,
+                                "json_type": type(call_object).__name__,
+                            },
+                        )
+                    call = cast(dict[str, Any], call_object)
+                    tool_args = call.get("args")
+                    if tool_args is None:
+                        tool_args = call.get("arguments")
+                    if tool_args is None:
+                        tool_args = call.get("input")
+                    messages.append(
+                        _build_message(
+                            provider="antigravity",
+                            session_id=session_id,
+                            source_line=parsed.line_number * 1000 + tool_index,
+                            role="tool",
+                            timestamp=timestamp,
+                            phase=None,
+                            text=_tool_text(call.get("name"), tool_args),
+                            is_tool=True,
+                        )
+                    )
+    return messages
+
+
 def _deduplicate(messages: Iterable[DialogueMessage]) -> list[DialogueMessage]:
     result: list[DialogueMessage] = []
     for message in messages:
@@ -894,6 +1255,25 @@ def _load_session(
             include_tools=include_tools,
             keep_client_context=keep_client_context,
         )
+    elif detected == "antigravity":
+        session_id, recorded_workspaces, root = _antigravity_meta(rows, source)
+        if not root:
+            raise StudyLogError("safety", "Antigravity subagent sessions are excluded")
+        if enforce_project and not (
+            recorded_workspaces
+            and any(_same_project(ws, canonical_project) for ws in recorded_workspaces)
+        ):
+            raise StudyLogError(
+                "safety",
+                "Antigravity session project does not match --project",
+                details={"source": str(source)},
+            )
+        messages = _antigravity_messages(
+            rows,
+            session_id=session_id,
+            include_tools=include_tools,
+            keep_client_context=keep_client_context,
+        )
     else:
         session_id, recorded_project, root = _claude_meta(rows, source)
         if not root:
@@ -915,9 +1295,10 @@ def _load_session(
             keep_client_context=keep_client_context,
         )
 
-    if detected == "claude" and not messages:
+    if detected in {"claude", "antigravity"} and not messages:
+        label = "Claude" if detected == "claude" else "Antigravity"
         raise StudyLogError(
-            "not_found", "Claude session contains no eligible root visible messages"
+            "not_found", f"{label} session contains no eligible root visible messages"
         )
 
     if not keep_duplicates:
@@ -950,6 +1331,22 @@ def discover_sessions(provider: str, project: str) -> tuple[list[SessionRef], li
             for directory in candidate_dirs:
                 if directory.is_dir():
                     paths.extend(("claude", path) for path in directory.glob("*.jsonl"))
+    if provider in {"auto", "antigravity"}:
+        for root in _antigravity_brain_roots():
+            if not root.is_dir():
+                continue
+            for conv_dir in sorted(root.iterdir()):
+                if not conv_dir.is_dir():
+                    continue
+                logs_dir = conv_dir / ".system_generated" / "logs"
+                if not logs_dir.is_dir():
+                    continue
+                full_log = logs_dir / "transcript_full.jsonl"
+                compact_log = logs_dir / "transcript.jsonl"
+                if full_log.is_file():
+                    paths.append(("antigravity", full_log))
+                elif compact_log.is_file():
+                    paths.append(("antigravity", compact_log))
 
     refs: list[SessionRef] = []
     warnings: list[dict[str, Any]] = []
@@ -962,6 +1359,10 @@ def discover_sessions(provider: str, project: str) -> tuple[list[SessionRef], li
         try:
             if expected_provider == "codex":
                 ref = _probe_codex_ref(resolved, canonical_project)
+                if ref is None:
+                    continue
+            elif expected_provider == "antigravity":
+                ref = _probe_antigravity_ref(resolved, canonical_project)
                 if ref is None:
                     continue
             else:
@@ -1789,7 +2190,7 @@ def _resolve_for_read(
 
 def _command_preview(args: argparse.Namespace) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     data = _resolve_for_read(args, tail_lenient=True)
-    selection = select_messages(data.messages, date=args.date)
+    selection = _selection_from_args(data, args)
     messages = []
     for message in selection.messages:
         report = _privacy_report([message])
@@ -2428,7 +2829,7 @@ def build_parser() -> argparse.ArgumentParser:
     preview_parser = subparsers.add_parser("preview")
     _add_source_selector(preview_parser)
     _add_normalization_flags(preview_parser)
-    preview_parser.add_argument("--date")
+    _add_boundary_flags(preview_parser)
     preview_parser.add_argument("--preview-chars", type=int, default=160)
 
     extract_parser = subparsers.add_parser("extract")

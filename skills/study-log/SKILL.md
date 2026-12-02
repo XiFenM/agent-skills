@@ -1,6 +1,6 @@
 ---
 name: study-log
-description: 从 Claude Code 或 Codex 会话中发现、预览和选择可见学习对话，并按需生成结构化学习过程记录或安全归档可追溯可见文本。Use when the user asks to 整理学习记录、提取纠错或高价值问答、准备制卡素材、保存原始／逐轮可见对话，或为审计、研究和复盘归档学习会话。
+description: 从 Claude Code、Codex 或 Antigravity 会话中发现、预览和选择可见学习对话，并按需生成结构化学习过程记录或安全归档可追溯可见文本。Use when the user asks to 整理学习记录、提取纠错或高价值问答、准备制卡素材、保存原始／逐轮可见对话，或为审计、研究和复盘归档学习会话。
 ---
 
 # Study Log
